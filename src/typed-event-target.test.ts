@@ -311,6 +311,191 @@ describe(TypedEventTarget.constructor.name, () => {
         });
     });
 
+    it('does not count duplicate listeners', () => {
+        const target = new ImplementedTypedEventTarget();
+        let callCount = 0;
+        function listener() {
+            callCount++;
+        }
+
+        target.addEventListener(SubEventTypeEnum.Herp, listener);
+        target.addEventListener(SubEventTypeEnum.Herp, listener);
+        target.addEventListener(SubEventTypeEnum.Herp, listener, {
+            capture: false,
+        });
+        target.dispatchEvent(new SubEventHerp());
+        assert.strictEquals(callCount, 1);
+        assert.strictEquals(target.getListenerCount(), 1);
+
+        target.removeEventListener(SubEventTypeEnum.Herp, listener);
+        assert.strictEquals(target.getListenerCount(), 0);
+    });
+
+    it('ignores the once and signal options of duplicate listeners', () => {
+        const target = new ImplementedTypedEventTarget();
+        const abortController = new AbortController();
+        let callCount = 0;
+        function listener() {
+            callCount++;
+        }
+
+        target.addEventListener(SubEventTypeEnum.Herp, listener);
+        target.addEventListener(SubEventTypeEnum.Herp, listener, {
+            once: true,
+        });
+        target.addEventListener(SubEventTypeEnum.Herp, listener, {
+            signal: abortController.signal,
+        });
+        target.dispatchEvent(new SubEventHerp());
+        abortController.abort();
+        target.dispatchEvent(new SubEventHerp());
+        assert.strictEquals(callCount, 2);
+        assert.strictEquals(target.getListenerCount(), 1);
+    });
+
+    it('counts the same listener separately per event type', () => {
+        const target = new ImplementedTypedEventTarget();
+        function listener() {}
+
+        target.addEventListener(SubEventTypeEnum.Herp, listener);
+        target.addEventListener(SubEventTypeEnum.Derp, listener);
+        assert.strictEquals(target.getListenerCount(), 2);
+
+        target.removeEventListener(SubEventTypeEnum.Derp, listener);
+        assert.strictEquals(target.getListenerCount(), 1);
+    });
+
+    it('stops counting once listeners after they fire', () => {
+        const target = new ImplementedTypedEventTarget();
+        let callCount = 0;
+
+        target.addEventListener(
+            SubEventTypeEnum.Herp,
+            () => {
+                callCount++;
+            },
+            {
+                once: true,
+            },
+        );
+        target.dispatchEvent(new SubEventDerp());
+        assert.strictEquals(target.getListenerCount(), 1);
+
+        target.dispatchEvent(new SubEventHerp());
+        target.dispatchEvent(new SubEventHerp());
+        assert.strictEquals(callCount, 1);
+        assert.strictEquals(target.getListenerCount(), 0);
+    });
+
+    it('stops counting once listeners after they fire even when propagation is stopped', () => {
+        const target = new ImplementedTypedEventTarget();
+
+        target.addEventListener(
+            SubEventTypeEnum.Herp,
+            (event) => {
+                event.stopImmediatePropagation();
+            },
+            {
+                once: true,
+                capture: true,
+            },
+        );
+        target.dispatchEvent(new SubEventHerp());
+        assert.strictEquals(target.getListenerCount(), 0);
+    });
+
+    it('stops counting aborted listeners', () => {
+        const target = new ImplementedTypedEventTarget();
+        const abortController = new AbortController();
+        let callCount = 0;
+
+        target.addEventListener(
+            SubEventTypeEnum.Herp,
+            () => {
+                callCount++;
+            },
+            {
+                signal: abortController.signal,
+            },
+        );
+        assert.strictEquals(target.getListenerCount(), 1);
+
+        abortController.abort();
+        target.dispatchEvent(new SubEventHerp());
+        assert.strictEquals(callCount, 0);
+        assert.strictEquals(target.getListenerCount(), 0);
+
+        target.addEventListener(
+            SubEventTypeEnum.Herp,
+            () => {
+                callCount++;
+            },
+            {
+                signal: AbortSignal.abort(),
+            },
+        );
+        target.dispatchEvent(new SubEventHerp());
+        assert.strictEquals(callCount, 0);
+        assert.strictEquals(target.getListenerCount(), 0);
+    });
+
+    it('tracks a listener re-added by an earlier abort listener on its signal', () => {
+        const target = new ImplementedTypedEventTarget();
+        const abortController = new AbortController();
+        let callCount = 0;
+        function listener() {
+            callCount++;
+        }
+
+        abortController.signal.addEventListener('abort', () => {
+            target.addEventListener(SubEventTypeEnum.Herp, listener);
+        });
+        target.addEventListener(SubEventTypeEnum.Herp, listener, {
+            signal: abortController.signal,
+        });
+        abortController.abort();
+        assert.strictEquals(target.getListenerCount(), 1);
+
+        target.destroy();
+        target.dispatchEvent(new SubEventHerp());
+        assert.strictEquals(callCount, 0);
+    });
+
+    it('stops counting aborted listeners when abort propagation is stopped', () => {
+        const target = new ImplementedTypedEventTarget();
+        const abortController = new AbortController();
+
+        abortController.signal.addEventListener('abort', (event) => {
+            event.stopImmediatePropagation();
+        });
+        target.addEventListener(SubEventTypeEnum.Herp, () => {}, {
+            signal: abortController.signal,
+        });
+        abortController.abort();
+        assert.strictEquals(target.getListenerCount(), 0);
+    });
+
+    it('removes listeners added with equivalent capture options', () => {
+        const target = new ImplementedTypedEventTarget();
+        function listener() {}
+
+        target.addEventListener(SubEventTypeEnum.Herp, listener, {
+            passive: true,
+        });
+        target.removeEventListener(SubEventTypeEnum.Herp, listener);
+        assert.strictEquals(target.getListenerCount(), 0);
+
+        target.addEventListener(SubEventTypeEnum.Herp, listener, true);
+        target.removeEventListener(SubEventTypeEnum.Herp, listener, {
+            capture: true,
+        });
+        assert.strictEquals(target.getListenerCount(), 0);
+
+        target.addEventListener(SubEventTypeEnum.Herp, listener, true);
+        target.removeEventListener(SubEventTypeEnum.Herp, listener);
+        assert.strictEquals(target.getListenerCount(), 1);
+    });
+
     it('destroys itself', () => {
         const instance = new TypedEventTarget<SubEventDerp>();
         instance.addEventListener(SubEventTypeEnum.Derp, () => {});

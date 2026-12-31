@@ -1,4 +1,4 @@
-import {filterOutIndexes} from '@augment-vir/common/dist/augments/array/filter.js';
+import {check} from '@augment-vir/assert';
 import {type ExtractEventByType, type ExtractEventTypes} from './events/event-types.js';
 import {type TypedEventListenerOrEventListenerObject} from './listener.js';
 
@@ -21,7 +21,10 @@ export class TypedEventTarget<const PossibleEvents extends Readonly<Event>> exte
     protected setupListeners: {
         type: string;
         callback: TypedEventListenerOrEventListenerObject<any>;
-        options: boolean | EventListenerOptions | undefined;
+        capture: boolean;
+        signal: AbortSignal | undefined;
+        /** Aborted when this listener is removed, to clean up its `once` tracker. */
+        onceTrackerController: AbortController;
     }[] = [];
 
     /**
@@ -29,6 +32,7 @@ export class TypedEventTarget<const PossibleEvents extends Readonly<Event>> exte
      * be counted.
      */
     public getListenerCount(): number {
+        this.removeAbortedSetupListeners();
         return this.setupListeners.length;
     }
 
@@ -43,18 +47,45 @@ export class TypedEventTarget<const PossibleEvents extends Readonly<Event>> exte
         > | null,
         options?: boolean | AddEventListenerOptions | undefined,
     ): void {
+        const capture = readCapture(options);
+        const signal = check.isBoolean(options) ? undefined : options?.signal;
+
+        /** The native `EventTarget` ignores duplicate listeners and listeners with aborted signals. */
+        if (callback && !signal?.aborted && !this.findSetupListener(type, callback, capture)) {
+            const setupListener = {
+                type,
+                callback,
+                capture,
+                signal,
+                onceTrackerController: new AbortController(),
+            };
+
+            if (!check.isBoolean(options) && options?.once) {
+                /**
+                 * Added before the listener itself so that a `stopImmediatePropagation()` call
+                 * inside the listener can't stop this from firing.
+                 */
+                super.addEventListener(
+                    type,
+                    () => {
+                        this.removeSetupListener(setupListener);
+                    },
+                    {
+                        capture,
+                        once: true,
+                        signal: setupListener.onceTrackerController.signal,
+                    },
+                );
+            }
+
+            this.setupListeners.push(setupListener);
+        }
+
         super.addEventListener(
             type,
             callback as EventListenerOrEventListenerObject | null,
             options,
         );
-        if (callback) {
-            this.setupListeners.push({
-                type,
-                callback,
-                options,
-            });
-        }
     }
 
     /**
@@ -82,25 +113,52 @@ export class TypedEventTarget<const PossibleEvents extends Readonly<Event>> exte
             options,
         );
 
-        const previouslyAddedListenerIndex = this.setupListeners.findIndex((listener) => {
-            if (
-                listener.type !== type ||
-                ((typeof options !== 'undefined' || typeof listener.options !== 'undefined') &&
-                    (typeof options !== typeof listener.options ||
-                        (typeof listener.options === 'boolean' &&
-                            typeof options === 'boolean' &&
-                            options !== listener.options) ||
-                        (typeof listener.options === 'object' &&
-                            typeof options === 'object' &&
-                            options.capture !== listener.options.capture)))
-            ) {
-                return false;
-            }
+        const setupListener = this.findSetupListener(type, callback, readCapture(options));
+        if (setupListener) {
+            this.removeSetupListener(setupListener);
+        }
+    }
 
-            return listener.callback === callback;
+    /**
+     * Find the tracked listener that the native `EventTarget` would treat as the same listener:
+     * same `type`, `callback`, and `capture`. Listeners whose signal has aborted are pruned first.
+     */
+    protected findSetupListener(
+        type: string,
+        callback: TypedEventListenerOrEventListenerObject<any> | null,
+        capture: boolean,
+    ) {
+        this.removeAbortedSetupListeners();
+        return this.setupListeners.find((listener) => {
+            return (
+                listener.type === type &&
+                listener.callback === callback &&
+                listener.capture === capture
+            );
         });
+    }
 
-        this.setupListeners = filterOutIndexes(this.setupListeners, [previouslyAddedListenerIndex]);
+    /**
+     * Per the DOM spec, an `EventTarget` drops a listener as soon as its signal aborts, before any
+     * of the signal's `abort` listeners run, so aborted listeners are pruned here instead of from
+     * an `abort` listener. Listening to the signal would also keep this target from being garbage
+     * collected for as long as the signal lives.
+     */
+    protected removeAbortedSetupListeners() {
+        this.setupListeners
+            .filter((listener) => listener.signal?.aborted)
+            .forEach((listener) => this.removeSetupListener(listener));
+    }
+
+    /**
+     * Stop tracking a listener and clean up its `once` tracker. This does not remove the listener
+     * from the native `EventTarget`.
+     */
+    protected removeSetupListener(
+        setupListener: Readonly<TypedEventTarget<any>['setupListeners'][number]>,
+    ) {
+        setupListener.onceTrackerController.abort();
+        this.setupListeners = this.setupListeners.filter((listener) => listener !== setupListener);
     }
 
     /** Remove all currently attached event listeners. */
@@ -109,14 +167,22 @@ export class TypedEventTarget<const PossibleEvents extends Readonly<Event>> exte
             super.removeEventListener(
                 listenerSetup.type,
                 listenerSetup.callback,
-                listenerSetup.options,
+                listenerSetup.capture,
             );
+            this.removeSetupListener(listenerSetup);
         });
-        this.setupListeners = [];
     }
 
     /** Remove all internal state to free up resources. */
     public destroy(): void {
         this.removeAllEventListeners();
     }
+}
+
+/**
+ * `capture` is the only option that's part of a listener's identity, as in the native
+ * `EventTarget`.
+ */
+function readCapture(options: boolean | Readonly<EventListenerOptions> | undefined) {
+    return check.isBoolean(options) ? options : !!options?.capture;
 }
